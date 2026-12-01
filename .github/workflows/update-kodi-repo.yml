@@ -1,0 +1,42 @@
+name: Update Kodi repository index
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'zips/**/*.zip'
+      - '.github/workflows/update-kodi-repo.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kodi-repo-index-main
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Validate ZIPs and regenerate index
+        run: |
+          python3 update_repo.py
+          python3 update_repo.py --check
+      - name: Publish generated files
+        run: |
+          git add -- addons.xml addons.xml.md5 addon.xml zips/
+          if git diff --cached --quiet; then
+            echo "Repository index is already current."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update Kodi repository index"
+          git push origin HEAD:main
