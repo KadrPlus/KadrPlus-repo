@@ -1,0 +1,85 @@
+name: KissKH API Diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: 'Publiczny tytul do testu wyszukiwania (bez danych prywatnych)'
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check public API response
+        env:
+          SEARCH_TITLE: ${{ inputs.title }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def shape(value, depth=0):
+              if isinstance(value, dict):
+                  if depth >= 3:
+                      return {"type": "object", "keys": sorted(value)[:30]}
+                  return {k: shape(v, depth+1) for k, v in list(value.items())[:30]}
+              if isinstance(value, list):
+                  return {"type": "array", "count": len(value),
+                          "first_item_schema": shape(value[0], depth+1) if value and depth < 3 else None}
+              return type(value).__name__
+
+          query = os.environ.get("SEARCH_TITLE", "").strip()
+          if not query or len(query) > 160:
+              raise SystemExit("Enter a public title of 1-160 characters.")
+
+          opener = urllib.request.build_opener(NoRedirect())
+          base = "https://kisskh.is/api/DramaList/Search"
+          headers = {"Accept": "application/json", "User-Agent": "KadrPlus-API-Diagnostics/1.0"}
+          for label, params in [("q", {"q": query}), ("q + type=0", {"q": query, "type": "0"})]:
+              print("\nVariant:", label, flush=True)
+              request = urllib.request.Request(base + "?" + urllib.parse.urlencode(params), headers=headers)
+              try:
+                  with opener.open(request, timeout=15) as response:
+                      print("HTTP:", response.status)
+                      print("Content-Type:", response.headers.get_content_type())
+                      raw = response.read(1024 * 1024 + 1)
+                  print("Bytes:", len(raw))
+                  if len(raw) > 1024 * 1024:
+                      print("Response exceeds diagnostic limit.")
+                      continue
+                  try:
+                      data = json.loads(raw)
+                  except (ValueError, UnicodeError):
+                      print("Not valid JSON; response body omitted.")
+                      continue
+                  print("JSON schema:", json.dumps(shape(data), ensure_ascii=True))
+                  items = data if isinstance(data, list) else []
+                  if isinstance(data, dict):
+                      for key in ("data", "items", "results", "list"):
+                          if isinstance(data.get(key), list):
+                              items = data[key]
+                              break
+                  print("Records recognized by current parser:", len(items))
+              except urllib.error.HTTPError as error:
+                  print("HTTP:", error.code)
+                  print("Content-Type:", error.headers.get_content_type())
+                  if error.code in (401, 403, 429) or 300 <= error.code < 400:
+                      print("Stopped: access restriction, rate limit or redirect.")
+                      break
+              except (OSError, urllib.error.URLError) as error:
+                  print("Connection error:", type(error).__name__)
+                  print("Reason:", str(getattr(error, "reason", error))[:200])
+                  break
+          PY
