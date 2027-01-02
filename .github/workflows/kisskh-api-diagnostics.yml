@@ -7,6 +7,18 @@ on:
         description: 'Publiczny tytul do testu wyszukiwania (bez danych prywatnych)'
         type: string
         required: true
+      year:
+        description: 'Rok wydania do odtworzenia testu (opcjonalny)'
+        type: string
+        required: false
+        default: ''
+      media_type:
+        description: 'Rodzaj materialu do odtworzenia testu'
+        type: choice
+        options:
+          - tvshow
+          - movie
+        default: tvshow
 
 permissions: {}
 
@@ -15,71 +27,168 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Check public API response
+      - name: Check public catalogue - exact title and candidate position
         env:
           SEARCH_TITLE: ${{ inputs.title }}
+          SEARCH_YEAR: ${{ inputs.year }}
+          MEDIA_TYPE: ${{ inputs.media_type }}
         run: |
           python3 - <<'PY'
+          import html
           import json
           import os
+          import re
+          import unicodedata
           import urllib.error
           import urllib.parse
           import urllib.request
+
+          MAX_BYTES = 1024 * 1024
+          MAX_FIXTURE_ROWS = 200
+          MAX_FIELD_LENGTH = 240
+          BASE = 'https://kisskh.is/api/DramaList/Search'
+          FIELDS = ('title', 'name', 'dramaName', 'label', 'year', 'releaseDate',
+                    'release_date', 'firstAirDate', 'first_air_date', 'airDate',
+                    'type', 'contentType', 'mediaType', 'dramaType', 'episodesCount')
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
                   return None
 
-          def shape(value, depth=0):
-              if isinstance(value, dict):
-                  if depth >= 3:
-                      return {"type": "object", "keys": sorted(value)[:30]}
-                  return {k: shape(v, depth+1) for k, v in list(value.items())[:30]}
-              if isinstance(value, list):
-                  return {"type": "array", "count": len(value),
-                          "first_item_schema": shape(value[0], depth+1) if value and depth < 3 else None}
-              return type(value).__name__
+          def title_key(value):
+              text = unicodedata.normalize('NFKC', html.unescape(str(value or '')))
+              return ' '.join(text.casefold().split())
 
-          query = os.environ.get("SEARCH_TITLE", "").strip()
-          if not query or len(query) > 160:
-              raise SystemExit("Enter a public title of 1-160 characters.")
+          def catalogue_title(item):
+              return item.get('title') or item.get('name') or item.get('dramaName') or item.get('label') or ''
 
+          def exact_title_match(candidate, wanted):
+              # Same exact/explicit bilingual comparison as the new matcher.
+              # This is NOT a complete implementation of fuzzy ranking or year/type checks.
+              def parts(value):
+                  value = html.unescape(str(value or '')).strip()
+                  return [value, *re.split(r'\s+(?:/|\|)\s+', value)]
+              left = {title_key(x) for x in parts(candidate)} - {''}
+              right = {title_key(x) for x in parts(wanted)} - {''}
+              return bool(left & right)
+
+          def extract_rows(data):
+              if isinstance(data, list):
+                  return data
+              if isinstance(data, dict):
+                  for key in ('data', 'items', 'results', 'list'):
+                      if isinstance(data.get(key), list):
+                          return data[key]
+              return []
+
+          def record_id(row):
+              if not isinstance(row, dict):
+                  return None
+              value = row.get('id') or row.get('dramaId') or row.get('drama_id')
+              return value if type(value) in (str, int) and value else None
+
+          def inspect_rows(rows, wanted):
+              seen = set()
+              matches = []
+              for pos, row in enumerate(rows, 1):
+                  rid = record_id(row)
+                  if rid is None or rid in seen:
+                      continue
+                  seen.add(rid)
+                  if exact_title_match(catalogue_title(row), wanted):
+                      matches.append({'response_position': pos, 'unique_position': len(seen)})
+              return len(seen), matches
+
+          def safe_fixture(rows):
+              # Only public catalogue fields needed for offline title matching.
+              # Never log the body, server IDs, media URLs, headers, cookies or tokens.
+              if len(rows) > MAX_FIXTURE_ROWS:
+                  return None, 'row-limit'
+              mapped, fixture = {}, []
+              for row in rows:
+                  rid = record_id(row)
+                  if rid is None:
+                      fixture.append({})
+                      continue
+                  canonical = str(rid)
+                  if canonical not in mapped:
+                      mapped[canonical] = len(mapped) + 1
+                  fake_id = mapped[canonical]
+                  # Preserve integer/string ID distinction and duplicates for replay.
+                  clean = {'id': str(fake_id) if isinstance(rid, str) else fake_id}
+                  for key in FIELDS:
+                      value = row.get(key)
+                      if isinstance(value, str):
+                          if len(value) > MAX_FIELD_LENGTH or re.search(r'(?i)https?://|bearer\s+|token\s*=', value):
+                              return None, 'unexpected-field-value'
+                          clean[key] = value
+                      elif type(value) in (int, float, bool):
+                          clean[key] = value
+                      elif value is not None:
+                          return None, 'unexpected-field-type'
+                  fixture.append(clean)
+              return fixture, None
+
+          query = os.environ.get('SEARCH_TITLE', '').strip()
+          year_text = os.environ.get('SEARCH_YEAR', '').strip()
+          media_type = os.environ.get('MEDIA_TYPE', 'tvshow')
+          if not query or len(query) > 160 or '\n' in query or '\r' in query:
+              raise SystemExit('Enter a public title of 1-160 characters.')
+          if year_text and not re.fullmatch(r'(?:19|20)\d{2}', year_text):
+              raise SystemExit('Year must have four digits, or be empty.')
+          if media_type not in ('tvshow', 'movie'):
+              raise SystemExit('Invalid media type.')
+          year = int(year_text) if year_text else None
           opener = urllib.request.build_opener(NoRedirect())
-          base = "https://kisskh.is/api/DramaList/Search"
-          headers = {"Accept": "application/json", "User-Agent": "KadrPlus-API-Diagnostics/1.0"}
-          for label, params in [("q", {"q": query}), ("q + type=0", {"q": query, "type": "0"})]:
-              print("\nVariant:", label, flush=True)
-              request = urllib.request.Request(base + "?" + urllib.parse.urlencode(params), headers=headers)
+          headers = {'Accept': 'application/json', 'User-Agent': 'KadrPlus-API-Diagnostics/2.0'}
+          first_nonempty = False
+          for label, params in [('q', {'q': query}), ('q + type=0', {'q': query, 'type': '0'})]:
+              print('\nVariant:', label, flush=True)
+              request = urllib.request.Request(BASE + '?' + urllib.parse.urlencode(params), headers=headers)
               try:
                   with opener.open(request, timeout=15) as response:
-                      print("HTTP:", response.status)
-                      print("Content-Type:", response.headers.get_content_type())
-                      raw = response.read(1024 * 1024 + 1)
-                  print("Bytes:", len(raw))
-                  if len(raw) > 1024 * 1024:
-                      print("Response exceeds diagnostic limit.")
-                      continue
+                      print('HTTP:', response.status)
+                      print('Content-Type:', response.headers.get_content_type())
+                      raw = response.read(MAX_BYTES + 1)
+                  print('Bytes:', len(raw))
+                  if len(raw) > MAX_BYTES:
+                      print('Stopped: response exceeds diagnostic limit.')
+                      break
                   try:
                       data = json.loads(raw)
                   except (ValueError, UnicodeError):
-                      print("Not valid JSON; response body omitted.")
+                      print('Not valid JSON; response body omitted.')
                       continue
-                  print("JSON schema:", json.dumps(shape(data), ensure_ascii=True))
-                  items = data if isinstance(data, list) else []
-                  if isinstance(data, dict):
-                      for key in ("data", "items", "results", "list"):
-                          if isinstance(data.get(key), list):
-                              items = data[key]
-                              break
-                  print("Records recognized by current parser:", len(items))
+                  rows = extract_rows(data)
+                  if rows:
+                      first = next((x for x in rows if isinstance(x, dict)), {})
+                      print('Record keys:', json.dumps(sorted(first), ensure_ascii=True))
+                  print('Catalogue records:', len(rows))
+                  unique_count, matches = inspect_rows(rows, query)
+                  print('Unique valid candidates:', unique_count)
+                  print('Exact matches:', len(matches))
+                  print('Exact match positions:', json.dumps(matches, ensure_ascii=True))
+                  print('Exact match in legacy first 12:', 'YES' if any(x['unique_position'] <= 12 for x in matches) else 'NO')
+                  print('Exact match anywhere:', 'YES' if matches else 'NO')
+                  # The production search uses the first nonempty response. Log only
+                  # that reduced fixture for replay with both real versions offline.
+                  if rows and not first_nonempty:
+                      first_nonempty = True
+                      fixture, reason = safe_fixture(rows)
+                      if fixture is None:
+                          print('Offline replay fixture omitted:', reason)
+                      else:
+                          print('CATALOG_FIXTURE:', json.dumps({'query': query, 'year': year,
+                              'media_type': media_type, 'variant': label, 'rows': fixture},
+                              ensure_ascii=True, separators=(',', ':')))
               except urllib.error.HTTPError as error:
-                  print("HTTP:", error.code)
-                  print("Content-Type:", error.headers.get_content_type())
+                  print('HTTP:', error.code)
+                  print('Content-Type:', error.headers.get_content_type())
                   if error.code in (401, 403, 429) or 300 <= error.code < 400:
-                      print("Stopped: access restriction, rate limit or redirect.")
+                      print('Stopped: access restriction, rate limit or redirect.')
                       break
               except (OSError, urllib.error.URLError) as error:
-                  print("Connection error:", type(error).__name__)
-                  print("Reason:", str(getattr(error, "reason", error))[:200])
+                  print('Connection error:', type(error).__name__)
+                  print('Reason:', str(getattr(error, 'reason', error))[:160])
                   break
           PY
